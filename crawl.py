@@ -1,80 +1,106 @@
-"""The family's `crawl` task (see scrape.json). Try it without the hub: python crawl.py --local [url] The pool worker runs it with the assignment's env and:
-SCRAPE_POOL_PROJECT (which project), SCRAPE_JOB_INDEX / SCRAPE_TOTAL_JOBS (this worker's slice), SCRAPE_MAX_HOURS (time budget).
+"""The family's `crawl` task: one queue item = one (report, year, state) call of the UDISE+ archive dashboard API, all districts of the state.
 
-It claims queue items from the hub, fetches each page politely (threads and delay come from the hub on every call), keeps the
-raw page in the family's bucket (the hub signs the upload; this code never holds a storage key), stores one record per book,
-and reports the standard counters (n_http, t_http_s, http_error, http_<code>) the hub uses for politeness and tracking.
+Per item: POST getTabularData, keep the answer raw (gzip) in the family's bucket through the hub, and store one record with the rows.
+An answer with no data (one row of only nulls, or an empty list) is a result too: the record says n_rows 0 and the item is done.
+Try one call without the hub:
+    python crawl.py --local 96 16 27          (report id, year id, state code)
+The pool worker sets SCRAPE_POOL_PROJECT, SCRAPE_JOB_INDEX / SCRAPE_TOTAL_JOBS, SCRAPE_MAX_HOURS and API.
 """
+import datetime
 import gzip
-import html
+import hashlib
 import json
 import os
-import re
 import sys
 import time
 
 import requests
-from scrape_hub_client import HubClient, LocalHub, timed_get
+from scrape_hub_client import HubClient, LocalHub, stop_flag, timed_post
+
+from family import HEADERS, API as DEFAULT_API, tabular_body
 
 PROJECT = os.environ.get("SCRAPE_POOL_PROJECT", "")
-SITE = os.environ.get("SITE", "https://books.toscrape.com")
+API = os.environ.get("API", DEFAULT_API)
 DEADLINE = time.time() + float(os.environ.get("SCRAPE_MAX_HOURS", "1")) * 3600 - 120
-UA = "s1d-labs scraper (https://github.com/s1d-labs)"
-BOOK = re.compile(r'<article class="product_pod">.*?<a href="([^"]+)" title="([^"]+)".*?<p class="price_color">([^<]+)</p>.*?'
-                  r'<p class="instock availability">\s*(?:<i[^>]*></i>)?\s*([^<]+?)\s*</p>', re.S)
 
 
-def parse(page):
-    """[(record_id, data)] for the books on one catalogue page. Pure: test it on saved pages."""
-    out = []
-    for href, title, price, stock in BOOK.findall(page):
-        slug = href.rsplit("/", 2)[-2]
-        out.append((slug, {"title": html.unescape(title), "price": price.strip(), "availability": stock.strip(),
-                           "url": SITE + "/catalogue/" + href.lstrip("./")}))
-    return out
-
-
-def local(url):
-    hub = LocalHub()
-    page = fetch(hub, requests.Session(), url)
-    rows = parse(page) if page else []
-    for rid, data in rows:
-        print(json.dumps({"record_id": rid, "data": data}, ensure_ascii=False))
-    print(f"{len(rows)} records, counters {hub.counts}", file=sys.stderr)
-
-
-def fetch(hub, session, url):
-    r = timed_get(hub, session, url, timeout=30, headers={"User-Agent": UA})    # counts n_http, t_http_s, http_<code>, http_error
+def fetch(hub, session, payload):
+    r = timed_post(hub, session, f"{API}/getTabularData", data=json.dumps(tabular_body(payload["map_id"], payload["year_id"], payload["state"])),
+                   timeout=180, headers=HEADERS)
     if r is None or r.status_code != 200:
         return None
-    if not r.encoding or r.encoding.lower() == "iso-8859-1":     # no charset declared: requests guesses Latin-1; trust the content
-        r.encoding = r.apparent_encoding or "utf-8"
-    return r.text
+    return r.content
+
+
+def real_rows(answer):
+    """Rows that carry a value: the dashboard answers 'no data' with one row of only nulls."""
+    rows = answer.get("rowValue") or []
+    return [r for r in rows if any(v is not None for v in r.values())]
+
+
+def result(item, body):
+    """(record_id, data, upload files), or None when the answer is not usable."""
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(answer, dict) or not isinstance(answer.get("rowValue"), list) or not isinstance(answer.get("columnName"), list):
+        return None
+    pl = item["payload"]
+    rows = real_rows(answer)
+    path = f"raw/{pl['report_code']}/{pl['year']}/{pl['state']}.json.gz"
+    data = {"map_id": pl["map_id"], "report_code": pl["report_code"], "report_name": pl["report_name"], "year_id": pl["year_id"],
+            "year": pl["year"], "state": pl["state"], "state_name": pl["state_name"],
+            "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "columns": answer["columnName"], "n_rows": len(rows), "rows": rows,
+            "raw_sha256": hashlib.sha256(body).hexdigest(), "raw_path": path}
+    return item["key"], data, [(path, gzip.compress(body), "application/gzip")]
+
+
+def local(argv):
+    hub = LocalHub()
+    pl = {"map_id": int(argv[0]), "report_code": f"R{argv[0]}", "report_name": "local", "year_id": argv[1], "year": argv[1],
+          "state": argv[2], "state_name": argv[2]}
+    body = fetch(hub, requests.Session(), pl)
+    res = result({"key": "local", "payload": pl}, body) if body else None
+    if res:
+        d = res[1]
+        print(json.dumps({k: d[k] for k in ("report_code", "year", "state", "n_rows")}), "columns", len(d["columns"]))
+        print(json.dumps(d["rows"][:2], ensure_ascii=False)[:600])
+    print("counters", hub.counts, "ok" if res else "NOT USABLE", file=sys.stderr)
 
 
 def main():
     hub = HubClient(PROJECT, job_index=int(os.environ.get("SCRAPE_JOB_INDEX", "0")), total_jobs=int(os.environ.get("SCRAPE_TOTAL_JOBS", "1")))
+    stop = stop_flag()
     session = requests.Session()
     try:
-        while time.time() < DEADLINE:
+        while time.time() < DEADLINE and not stop.is_set():
             if hub.settings.get("paused"):
-                time.sleep(30)                          # the hub holds us (site down, or the family owner paused it)
+                time.sleep(30)
                 continue
             items = hub.claim(1, steal=True, retry_failed=True)
             if not items:
-                break                                   # nothing left for this project: exit, the worker asks the hub for more
+                break
             item = items[0]
-            page = fetch(hub, session, item["payload"]["url"])
-            if page is None:
-                hub.complete([item["key"]], "failed", error="page did not load")
+            body = fetch(hub, session, item["payload"])
+            res = result(item, body) if body else None
+            if res is None:
+                hub.failure("answer", item["key"], "no usable answer", what=item["payload"]["report_code"])
+                hub.complete([item["key"]], "failed", error="no usable answer")
                 continue
-            hub.upload_many([(f"pages/{item['key']}.html.gz", gzip.compress(page.encode()), "application/gzip")])
-            rows = parse(page)
-            for rid, data in rows:
-                hub.record(rid, {**data, "page": item["key"]})
-            hub.complete([item["key"]], "done", fetched=len(rows))
-            time.sleep(max(0.5, hub.settings.get("delay_ms", 0) / 1000))
-        hub.close()
+            rid, data, files = res
+            try:
+                hub.upload_many(files)
+            except RuntimeError as e:      # bucket throttling (HTTP 503): fail this item only, the hub retries it
+                hub.failure("upload", item["key"], str(e)[:150])
+                hub.complete([item["key"]], "failed", error="upload failed")
+                time.sleep(5)
+                continue
+            hub.record(rid, data)
+            hub.complete([item["key"]], "done", fetched=1)
+            time.sleep(max(2.0, hub.settings.get("delay_ms", 0) / 1000))
+        hub.close("failed", "stopped by signal") if stop.is_set() else hub.close()
     except BaseException as e:
         hub.close("failed", f"{type(e).__name__}: {e}"[:200])
         raise
@@ -82,6 +108,6 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--local"]:
-        local(sys.argv[2] if len(sys.argv) > 2 else SITE + "/catalogue/page-1.html")
+        local(sys.argv[2:])
     else:
         main()

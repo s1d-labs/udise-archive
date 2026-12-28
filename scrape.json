@@ -1,13 +1,8 @@
 {
   "family": "udise-archive",
-  "about": "UDISE+ data from old archive",
-  "setup": [
-    "pip install -r requirements.txt"
-  ],
+  "about": "UDISE+ archive dashboard (dashboard.udiseplus.gov.in/udiseplus-archive): the old DISE/UDISE school statistics 2012-13 to 2021-22 by state and district: enrolment by class and social group, schools by type and management, teachers, pupil-teacher ratio, toilets, drinking water. Open JSON API, no login. One queue item = one report, one year, one state (all districts).",
+  "setup": ["pip install -r requirements.txt"],
   "tasks": {
-    "crawl": [
-      "python",
-      "crawl.py"
-    ]
+    "crawl": ["python", "crawl.py"]
   }
 }
