@@ -44,7 +44,12 @@ def result(item, body):
         answer = json.loads(body)
     except ValueError:
         return None
-    if not isinstance(answer, dict) or not isinstance(answer.get("rowValue"), list) or not isinstance(answer.get("columnName"), list):
+    if not isinstance(answer, dict):
+        return None
+    if answer.get("rowValue") is None and answer.get("columnName") is None and not answer.get("errorMessage"):
+        # the other "no data" answer (about 210 bytes, every field null): the report has nothing for this year and state
+        answer = {"rowValue": [], "columnName": []}
+    if not isinstance(answer.get("rowValue"), list) or not isinstance(answer.get("columnName"), list):
         return None
     pl = item["payload"]
     rows = real_rows(answer)

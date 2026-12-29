@@ -86,3 +86,9 @@ def test_list_items_skips_old_years_null_years_and_reports_without_district_leve
     items = family.list_items(FakeSession())
     assert [i["key"] for i in items] == ["m1|y13|s30", "m1|y13|s10", "m1|y14|s30", "m1|y14|s10"]
     assert family.list_items(FakeSession(), limit=1)[0]["key"] == "m1|y13|s30"
+
+
+def test_all_null_answer_is_no_data_not_a_failure():
+    res = crawl.result(item(year="17", state="12"), load("empty_null"))
+    assert res and res[1]["n_rows"] == 0 and res[1]["columns"] == []
+    assert crawl.result(item(), b'{"rowValue": null, "columnName": null, "errorMessage": "boom"}') is None
